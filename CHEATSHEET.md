@@ -41,16 +41,18 @@ and here's how I'd find out."* — stronger than a bluff.
 
 ```
 0  Keystroke → interrupt → input subsystem → browser
-1  URL parse · HSTS preload (BEFORE dns) · process model
-2  Caches: service worker → memory → disk → DNS → /etc/hosts
+1  URL parse · HTTPS-Upgrade / HSTS (BEFORE dns; google.com NOT preloaded → 301 to www) · process model
+2  Caches: service worker → memory → disk → open conn reuse → browser DNS → /etc/hosts → OS DNS cache
 3  DNS: getaddrinfo → nsswitch → resolv.conf → recursive → iterative
 4  ROUTING: longest prefix match → default gw → ARP → dst MAC = ROUTER
-5  TCP: SYN / SYN-ACK / ACK
-6  NAT: conntrack rewrites src ip:port
+5  TCP: SYN / SYN-ACK / ACK  (why 3? RFC: stop OLD DUPLICATE SYNs + ack both ISNs)
+6  NAT: conntrack rewrites src ip:port (every packet, from the 1st DNS query/SYN)
+6.5 BGP: AS_PATH, policy not shortest path
 7  TLS 1.3: 1-RTT, speculative key_share
-8  HTTP/2 or /3
-9  Render: DOM + CSSOM → render tree → layout → paint → composite
-10 Teardown: FIN/ACK ×2 → TIME_WAIT 60s
+8  HTTP/2 (1st visit) → Alt-Svc says h3 → HTTP/3 next time
+9  Server: GeoDNS → Google edge (GFE terminates TLS) → backbone → backend
+10 Render: DOM + CSSOM → render tree → layout → paint → composite
+11 Teardown: FIN/ACK ×2 → TIME_WAIT 60s (active closer; port exhaustion = CLIENT problem)
 ```
 
 **At every hop:** MAC rewritten · IP unchanged · TTL −1 · checksum recomputed

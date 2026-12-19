@@ -28,16 +28,22 @@ wrong. Your opening line:
 | # | Stage | Layer | Key mechanism |
 |---|-------|-------|---------------|
 | 0 | Keystroke → browser | Hardware/OS | Interrupt, input subsystem |
-| 1 | Browser parses the input | Application | URL parse, HSTS, process model |
-| 2 | Cache checks | Application | Service worker, HTTP cache, DNS cache |
+| 1 | Browser parses the input | Application | URL parse, HTTPS upgrade / HSTS, process model |
+| 2 | Cache checks | Application | Service worker, HTTP cache, existing connection, DNS cache |
 | 3 | DNS resolution | Application (L7) | Recursive + iterative queries |
 | 4 | Routing + ARP | L3 / L2 | Longest prefix match, ARP |
 | 5 | TCP handshake | L4 | SYN / SYN-ACK / ACK |
-| 6 | NAT | L3 | Conntrack table |
+| 6 | NAT | L3 + L4 | Conntrack table |
 | 6.5 | Across the internet | L3 | BGP, AS path, anycast |
 | 7 | TLS handshake | L5-6 | ECDHE, certificates |
 | 8 | HTTP request/response | L7 | HTTP/2 or HTTP/3 |
-| 9 | Rendering | Application | DOM → CSSOM → layout → paint |
+| 9 | Server side | — | Edge → load balancer → backend |
+| 10 | Rendering | Application | DOM → CSSOM → layout → paint |
+| 11 | Connection teardown | L4 | FIN / ACK, TIME_WAIT |
+
+> **The numbering is a teaching order, not a strict timeline.** NAT (6) and routing/ARP (4) are
+> not one-time steps: they apply to **every packet**, starting with the DNS query in Stage 3 and
+> the SYN in Stage 5.
 
 ---
 
@@ -48,10 +54,11 @@ Worth 20 seconds, because it shows you don't start your mental model at the appl
 ```
 Key press
   → keyboard matrix scan
-  → controller sends a USB HID report
-  → xHCI host controller raises an interrupt
+  → USB is host-polled: the host controller polls the keyboard's interrupt
+    endpoint, and the keyboard answers with a HID report
+  → xHCI host controller raises an interrupt to the CPU
   → kernel USB HID driver decodes it
-  → kernel input subsystem → /dev/input/eventX
+  → kernel input subsystem → /dev/input/eventX        (Linux; macOS uses IOKit HID)
   → display server (Wayland/X11 on Linux, WindowServer on macOS)
   → routed to the focused window
   → browser process
@@ -83,24 +90,39 @@ Two details worth knowing:
 - **The fragment (`#results`) is NEVER sent to the server.** It is client-side only — the browser
   uses it to scroll to an anchor. A surprising number of engineers don't know this.
 - **IDN → Punycode.** Non-ASCII hostnames are converted to ASCII (`münchen.de` →
-  `xn--mnchen-3ya.de`) because DNS is ASCII-only. Browsers also apply homograph-attack rules,
+  `xn--mnchen-3ya.de`) because hostnames are restricted to ASCII letters, digits and hyphens
+  (IDNA keeps the existing DNS infrastructure working unchanged). Browsers also apply homograph-attack rules,
   refusing to display a Unicode form that mixes scripts (to stop `аpple.com` with a Cyrillic 'а').
 
-### 1.3 HSTS check — this happens BEFORE DNS
+### 1.3 HTTP or HTTPS? Decided BEFORE DNS
 
-Chrome and Firefox ship with a **preloaded HSTS list compiled into the binary.** `google.com` is
-on it.
+Two separate browser mechanisms can turn `http://` into `https://` **before any request is sent**:
 
-So even if you typed `http://google.com`, the browser rewrites it to `https://` **internally,
-before a single packet leaves your machine.** No 301 redirect from the server. No plaintext
-request ever transmitted.
+**1. HSTS (HTTP Strict Transport Security).** If the browser knows a host is HSTS, it rewrites
+`http://` to `https://` **internally** and shows it in DevTools as a **`307 Internal Redirect`**
+(no packet is sent). It knows this in one of two ways:
+- the site sent a `Strict-Transport-Security` header on an earlier HTTPS visit, or
+- the host is on the **HSTS preload list compiled into the browser** (Chrome, Firefox, Safari
+  and Edge all use it; sites opt in at https://hstspreload.org).
 
-> **Why this exists:** without preloading, your very *first* visit to a site is over HTTP and is
-> hijackable (an SSL-stripping attack). The `Strict-Transport-Security` response header only
-> protects you *after* a successful first visit. The preload list closes that gap.
-> Sites opt in at https://hstspreload.org.
+> ⚠️ **Correction to a common claim: `google.com` is NOT on the HSTS preload list.** I checked
+> Chromium's list (`transport_security_state_static.json`, 19 Dec 2026). It has an entry for the
+> `.google` TLD, but none for `google.com` or `www.google.com`. Also, `curl http://www.google.com`
+> returns **200 over plain HTTP** with no HSTS header. Don't use google.com as your HSTS example;
+> use a preloaded site such as `github.com`, or say "a site on the preload list".
+
+**2. HTTPS-Upgrades (Chrome, rolled out to all users in 2023).** When you type `google.com`
+without a scheme, Chrome **tries `https://` first** and falls back to HTTP only if that fails.
+This is what actually gives you HTTPS for google.com.
+
+Then the server redirects: `https://google.com` → **`301` → `https://www.google.com/`**. That is
+a real extra round trip on the first visit (verified with `curl -sI https://google.com`).
+
+> **Why HSTS preload exists:** without it, the *first* visit to a site can go over HTTP and be
+> hijacked (an **SSL-stripping** attack). The `Strict-Transport-Security` header only protects you
+> *after* a successful first HTTPS visit. The preload list closes that gap.
 >
-> **Volunteer this detail** — it shows you understand the security model, not just the mechanics.
+> **Volunteer this detail.** It shows you understand the security model, not just the mechanics.
 
 ### 1.4 Chrome's process model
 
@@ -131,9 +153,12 @@ The fastest request is the one you never make. Before any DNS:
 | 1 | **Service worker** | JS that can intercept the request and answer entirely offline |
 | 2 | **Memory cache** | In the renderer, per-tab, dies with the tab |
 | 3 | **HTTP disk cache** | Governed by `Cache-Control`, `Expires`, `ETag` |
-| 4 | **Browser DNS cache** | Chrome keeps its own, separate from the OS |
-| 5 | **OS DNS cache** | `systemd-resolved`/`nscd` on Linux, `mDNSResponder` on macOS |
-| 6 | **`/etc/hosts`** | Static file, checked before DNS |
+| 4 | **An open connection** | If a usable connection to that origin is already open (keep-alive / HTTP/2), it is reused: **no DNS, no TCP, no TLS** |
+| 5 | **Browser DNS cache** | Chrome keeps its own, separate from the OS |
+| 6 | **`/etc/hosts`** | On Linux, glibc reads it **before** asking any DNS cache or server (`hosts: files ... dns` in nsswitch.conf) |
+| 7 | **OS DNS cache** | `systemd-resolved`/`nscd` on Linux, `mDNSResponder` on macOS (which also handles `/etc/hosts` on a Mac) |
+
+Rows 1–3 are about the *content*. Rows 4–7 come into play only once a network request is needed.
 
 **Fresh vs stale is the distinction that matters:**
 
@@ -151,8 +176,15 @@ The 304 path still costs a round trip but saves the bytes.
 
 ### 3.1 Application → OS
 
-The browser calls **`getaddrinfo()`**. This is a **libc function, not a syscall** — DNS resolution
-happens in userspace.
+The classic path: the browser calls **`getaddrinfo()`**. This is a **libc function, not a
+syscall**. DNS resolution happens in userspace.
+
+> **Accuracy notes for the follow-up:**
+> - Chrome can also use **its own built-in DNS client**, and with **Secure DNS (DoH)** turned on
+>   it sends queries over HTTPS directly, bypassing `getaddrinfo()` and the OS resolver.
+> - **macOS does not use `nsswitch.conf`.** `getaddrinfo()` asks `mDNSResponder` over IPC;
+>   `scutil --dns` shows the resolver config. The `nsswitch.conf` and `resolv.conf` below are the
+>   **Linux** path (and the path inside every Kubernetes pod).
 
 libc consults `/etc/nsswitch.conf` to decide *where* to look:
 
@@ -224,7 +256,16 @@ Returns the answer to your laptop, and caches it for the TTL.
 > queries on my behalf. The hierarchy servers never recurse — they only ever return a referral or an
 > answer."*
 
-**Why the root servers refuse to recurse:** they handle colossal query volume. Recursion would
+**Two real-world refinements (say these if he goes deeper):**
+- **Caching shortcuts the walk.** A busy resolver already has the `.com` NS records cached (TTL
+  2 days), so it usually skips the root and goes straight to `.com`, or even straight to
+  `ns1.google.com`. The full root → TLD → authoritative walk happens only on a cold cache.
+- **QNAME minimisation (RFC 9156).** The diagram shows the resolver asking the root for
+  `google.com`. Modern resolvers instead ask the root only **"who serves `com`?"** and the TLD only
+  for **`google.com`**, sending each server just the labels it needs. It's a privacy feature, and
+  BIND and Unbound enable it by default.
+
+**Why the root servers don't recurse:** they handle colossal query volume. Recursion would
 require holding per-query state and doing the work. Returning a referral is stateless and cheap —
 the same architectural instinct as a stateless service tier.
 
@@ -232,7 +273,7 @@ the same architectural instinct as a stateless service tier.
 
 **The 13 root servers.** There are 13 root server *names* (`a.root-servers.net` … `m.root-servers.net`)
 because 13 NS records with IPv4 glue was the maximum that fit in a 512-byte UDP DNS response. But
-there are **over 1,900 physical instances**, reachable via **anycast** — the same IP announced from
+there are **around 1,900+ instances** (check the live count at root-servers.org), reachable via **anycast** — the same IP announced from
 many locations, with BGP routing you to the nearest. So *"13 root servers"* is true of names and
 false of machines.
 
@@ -246,8 +287,8 @@ an OPT pseudo-record. If a response still doesn't fit, the server sets the **TC 
 and the client **retries over TCP/53**. So *"DNS is UDP"* is only mostly true — and firewalls that
 block TCP/53 break DNSSEC and large zones.
 
-**Caching / TTL.** Every record carries a TTL. **Negative caching** (RFC 2308) caches NXDOMAIN too,
-governed by the **MINIMUM field of the SOA record**. This is why a newly created record can appear
+**Caching / TTL.** Every record carries a TTL. **Negative caching** (RFC 2308) caches NXDOMAIN too.
+The negative TTL is the **smaller of the SOA record's own TTL and its MINIMUM field**. This is why a newly created record can appear
 "not to work" for a while — the *absence* was cached.
 
 **DNSSEC** provides **authenticity and integrity, NOT confidentiality.** Responses stay plaintext.
@@ -332,13 +373,16 @@ UNICAST REPLY ←
 > |-------|-----------|
 > | **L2 — MAC addresses** | **Rewritten at EVERY hop.** Only ever locally meaningful |
 > | **L3 — IP addresses** | **Unchanged end to end** (except at NAT) |
-> | **TTL** | Decremented by 1 each hop; header checksum recalculated |
+> | **TTL** | Decremented by 1 each hop; IPv4 header checksum recalculated (IPv6 calls it **Hop Limit** and has **no header checksum**) |
 >
 > **The sentence that answers this cleanly:**
 > *"MAC addresses are local delivery. IP addresses are end-to-end delivery."*
 >
-> TTL reaching zero produces an **ICMP Time Exceeded** — which is exactly how `traceroute` works:
-> send packets with TTL 1, 2, 3… and collect the ICMP errors to reveal each hop.
+> TTL reaching zero produces an **ICMP Time Exceeded**, which is exactly how `traceroute` works:
+> send probes with TTL 1, 2, 3… and collect the ICMP errors to reveal each hop.
+> Depth detail: Linux/macOS `traceroute` sends **UDP probes to high ports** by default, and the
+> destination answers the last one with **ICMP Port Unreachable**. Windows `tracert` uses
+> **ICMP Echo**. `traceroute -I` (ICMP) and `-T` (TCP, Linux) help when UDP is filtered.
 
 ### 4.4 What if it's IPv6? There is no ARP
 
@@ -383,6 +427,14 @@ ip -6 route
 
 Each layer treats the layer above as an opaque payload. That is the entire idea of layering.
 
+### 4.6 MTU — how big can one packet be?
+
+Ethernet's **MTU is 1500 bytes** (the IP packet, not counting the Ethernet header). A packet larger
+than a link's MTU must be fragmented, or dropped if the **DF (Don't Fragment)** bit is set. TCP
+sets DF and relies on **Path MTU Discovery**: the router that can't forward the packet sends back
+**ICMP "Fragmentation Needed"** (IPv6: **"Packet Too Big"**; IPv6 routers never fragment). If a
+firewall drops that ICMP message, you get a **PMTUD black hole** (see the follow-ups below).
+
 ### 4.7 Onto the wire
 
 The kernel places the frame in the NIC's **TX ring buffer** (a DMA-mapped region), then writes a
@@ -391,8 +443,9 @@ ring and raises an interrupt; Linux then switches to **NAPI polling** to avoid a
 under load.
 
 **Offloads:** TSO/GSO lets the kernel hand the NIC a 64 KB buffer that the NIC segments into
-MTU-sized packets in hardware. *This is also why `tcpdump` on the sending host shows packets far
-larger than the MTU* — they haven't been segmented yet. Good detail to volunteer.
+MTU-sized packets in hardware. *This is why `tcpdump` can show packets far larger than the MTU*:
+on the sender with TSO, they haven't been segmented yet; on the receiver, **GRO** has already merged
+them. Good detail to volunteer.
 
 ---
 
@@ -413,25 +466,47 @@ CLIENT                                                  SERVER
 | Option | Purpose |
 |--------|---------|
 | **ISN** | Initial sequence number, **randomized** per RFC 6528 (hash of the 4-tuple + a secret + a clock) to prevent sequence-prediction spoofing |
-| **MSS** | Max payload per segment. Typically MTU 1500 − 20 (IP) − 20 (TCP) = **1460** |
+| **MSS** | Max payload per segment. Typically MTU 1500 − 20 (IP) − 20 (TCP) = **1460**. Strictly, it is **announced**, not negotiated: each side tells the other the largest segment it can receive |
 | **Window Scale** | The 16-bit window field caps at 64 KB; this shifts it left by up to 14, enabling large bandwidth-delay products |
 | **SACK** | Lets the receiver acknowledge non-contiguous blocks, so one lost packet doesn't force retransmitting everything after it |
 | **Timestamps** | RTT measurement and PAWS (protection against wrapped sequence numbers) |
 
-**Why three messages and not two?**
-Each side must have **its own ISN acknowledged**. The client's SYN carries `x`; the server's ACK
-proves it arrived. The server's SYN carries `y`; the client's ACK proves it arrived. Two messages
-can only synchronize one direction.
+**Why three messages and not two?** Give two reasons:
 
-**A SYN consumes one sequence number despite carrying no data** — that is why the ACK is `x+1`.
+1. **The RFC's own reason (quote this).** RFC 9293 §3.5 (and RFC 793 before it): *"The principal
+   reason for the three-way handshake is to prevent old duplicate connection initiations from
+   causing confusion."* An old, delayed SYN from an earlier connection may arrive. With only two
+   messages, the server would open a connection for it. With three, the client sees a SYN-ACK it
+   doesn't recognise and answers with a **RST**, so the bogus connection never opens.
+2. **Both ISNs must be acknowledged.** The client's SYN carries `x`, and the server's ACK proves it
+   arrived. The server's SYN carries `y`, and the client's ACK proves it arrived. Two messages can
+   only confirm one direction. (The server's ACK and its own SYN are combined into one SYN-ACK,
+   which is why it's three messages and not four.)
+
+**A SYN consumes one sequence number despite carrying no data**, which is why the ACK is `x+1`.
+A FIN also consumes one.
+
+### If he pushes on the handshake: what can go wrong
+
+| Situation | What happens on the wire | What the app sees |
+|-----------|--------------------------|-------------------|
+| Port closed, host up | SYN → **RST/ACK** immediately | `ECONNREFUSED`, "connection refused", instant |
+| Firewall silently drops the SYN | SYN, then retransmissions with exponential backoff (initial RTO **1 s**, RFC 6298: 1, 2, 4, 8 … s) | Hangs, then timeout. Linux `tcp_syn_retries` default **6** → about **2 minutes** in total |
+| Firewall **REJECTs** | RST or ICMP unreachable from the firewall | Refused / "no route to host", instant |
+| SYN flood | Many SYNs from spoofed IPs, server's SYN queue fills | Server falls back to **SYN cookies** |
+| Accept queue full | See "Server-side queues" below | Hangs |
 
 ### The 4-tuple and ephemeral ports
 
 **Before sending the SYN the kernel must choose a source port.** It picks one from:
 
 ```bash
-sysctl net.ipv4.ip_local_port_range      # default 32768 61000  →  ~28,000 ports
+sysctl net.ipv4.ip_local_port_range      # Linux default 32768 60999 → 28,232 ports
+sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last   # macOS: 49152–65535 (the IANA range)
 ```
+
+(Linux default verified against the kernel's `Documentation/networking/ip-sysctl.rst`. Older
+kernels used `32768 61000`. The macOS values come from this Mac.)
 
 **A TCP connection is uniquely identified by a 4-tuple:**
 
@@ -451,8 +526,10 @@ sysctl net.ipv4.ip_local_port_range      # default 32768 61000  →  ~28,000 por
 > Kubernetes node doing SNAT for many pods to one external API (the node's single IP is the
 > bottleneck); any service making high-rate outbound calls to one endpoint.
 >
-> **Fixes:** enable **connection pooling / keep-alive** (by far the best — it removes the churn
-> entirely), widen `ip_local_port_range`, enable `net.ipv4.tcp_tw_reuse`, or add more source IPs.
+> **Fixes:** enable **connection pooling / keep-alive** (by far the best, because it removes the
+> churn entirely), widen `ip_local_port_range`, set `net.ipv4.tcp_tw_reuse=1` (default is `2`,
+> loopback only; it applies to **outgoing** connections and relies on TCP timestamps), or add more
+> source IPs.
 
 ```bash
 ss -s                              # socket summary by state
@@ -465,8 +542,13 @@ ss -tan state time-wait | wc -l    # count TIME_WAIT sockets
 
 - **SYN queue** — half-open connections in SYN_RCVD
 - **Accept queue** — completed handshakes waiting for the application to call `accept()`
-- If the app is slow to `accept()`, the accept queue fills and connections are dropped **silently**;
-  the client just sees a timeout. `ss -lnt` shows `Recv-Q`/`Send-Q` for listeners.
+- If the app is slow to `accept()`, the accept queue fills. By default (`tcp_abort_on_overflow=0`)
+  Linux **silently drops the client's final ACK** and keeps retransmitting the SYN-ACK, hoping
+  room appears. ⚠️ Subtle point: **the client already thinks it is ESTABLISHED**. Its
+  `connect()` returned successfully, so it sends the request and then waits. Linux also starts
+  dropping new SYNs. Result: the client sees a **hang or timeout, not a refusal**.
+- `ss -lnt` on a **listening** socket: `Recv-Q` = connections currently in the accept queue,
+  `Send-Q` = the queue's maximum (the backlog). `nstat -az TcpExtListenOverflows` counts drops.
 - **SYN cookies** encode the connection state into the ISN itself, so the server holds no state —
   a SYN-flood defence.
 
@@ -488,8 +570,17 @@ RETURN:   dst 203.0.113.7:61001   →  dst 192.168.1.50:54321
 ```
 
 The router keeps a **connection tracking table** mapping the translated tuple back to the original.
-This is why return traffic finds you — and why **NAT is inherently stateful**, and why the table
+This is why return traffic finds you, why **NAT is inherently stateful**, and why the table
 filling up (**conntrack exhaustion**) is a real production failure mode on Kubernetes nodes.
+
+- **When it happens:** to **every packet**, not after the handshake. The conntrack entry is
+  created by the **first** packet of a flow (your DNS query, then the SYN), and the rest of the
+  flow follows it.
+- **It rewrites ports too** (strictly, this is **NAPT/PAT**), which is why it touches L4 and
+  breaks protocols that put IPs inside the payload (classic FTP), unless there's a helper.
+- **Often there are two layers.** Many ISPs, including Indian mobile and broadband carriers, run
+  **Carrier-Grade NAT** (RFC 6598, `100.64.0.0/10`), so your router's "public" IP may not be public
+  at all.
 
 ---
 
@@ -505,14 +596,19 @@ with an AS number. Your ISP is one. Google is one (AS15169).
 ```
 "I, AS15169, can reach 142.250.0.0/15"
   → announced to peers, who re-announce with their own AS prepended
-  → AS_PATH builds up:  [ AS9498  AS6453  AS15169 ]
+  → AS_PATH builds up:  [ AS9498  AS6453  AS15169 ]     (illustrative path)
 ```
+
+(In reality big ISPs usually **peer directly** with Google, so the path is often just
+`[ your ISP, AS15169 ]`.)
 
 ### The three things worth saying about BGP
 
 **1. It is a path-vector protocol, not shortest-path.**
-Unlike OSPF inside a datacentre, BGP doesn't compute a shortest path. It selects by **policy**:
-local preference first, then AS path length, then MED, then eBGP over iBGP. **Traffic follows the
+Unlike an IGP such as OSPF (used *inside* one organisation's network), BGP doesn't compute a
+shortest path. It selects by **policy**. The usual order is: highest **local preference** →
+shortest **AS path** → lowest **origin** type → lowest **MED** → **eBGP over iBGP** → lowest IGP
+cost to the next hop → tie-breakers. (Cisco puts a vendor-specific "weight" before all of these.) **Traffic follows the
 commercially preferred route, not the geographically shortest one** — which is why a packet from
 Mumbai to Mumbai can transit Singapore.
 
@@ -524,7 +620,8 @@ repeated 10–20 times.
 Announce a prefix you don't own and traffic will flow to you — **BGP hijacking**. It has happened
 repeatedly, sometimes accidentally (Pakistan Telecom blackholing YouTube in 2008) and sometimes
 maliciously (to intercept cryptocurrency traffic). **RPKI** (Resource Public Key Infrastructure)
-mitigates it by cryptographically signing "this AS is authorised to announce this prefix."
+mitigates it by cryptographically signing "this AS is authorised to **originate** this prefix"
+(a ROA). Limitation: it validates only the **origin** AS, not the rest of the path.
 
 > **Anycast rests on BGP:** the *same* prefix is announced from many locations, and each router
 > simply picks the best path by its own policy — so you reach the topologically nearest instance.
@@ -580,6 +677,12 @@ message**, guessing the group (almost always X25519). If the guess is right — 
 is — the shared secret exists after one round trip. If wrong, the server sends `HelloRetryRequest`
 and you pay one extra RTT.
 
+> **Current detail (2024 onward):** Chrome (since version 131) and other Chromium browsers send a
+> **hybrid post-quantum key share, `X25519MLKEM768`** (classic X25519 combined with ML-KEM-768),
+> alongside plain X25519. Google's servers accept it. Reason: **"harvest now, decrypt later"**.
+> Traffic recorded today could be decrypted by a future quantum computer, so the key exchange is
+> being made quantum-safe now. (Certificate signatures are still classical.)
+
 ### Certificate validation — what the browser actually checks
 
 1. **Chain building** — leaf → intermediate → root, terminating in the OS/browser trust store
@@ -589,9 +692,13 @@ and you pay one extra RTT.
 4. **Hostname match** against the **SAN (Subject Alternative Name)** extension.
    ⚠️ **Modern browsers ignore CN entirely** — Chrome has required SAN since Chrome 58.
    Saying *"it checks the Common Name"* dates you badly.
-5. **Revocation** — CRLs are too large to be practical; OCSP costs a round trip and leaks browsing
-   history; **OCSP stapling** has the server present a signed, timestamped proof itself. Chrome
-   mostly uses **CRLSets**, a curated push-based list
+5. **Revocation**: the old approaches each had problems. CRLs are large. OCSP costs a round trip
+   and **leaks browsing history to the CA**. **OCSP stapling** has the server present a signed,
+   timestamped proof itself. **Where it stands now:** browsers don't do live OCSP checks by
+   default. Chrome uses **CRLSets** (a curated list pushed to the browser) and Firefox uses
+   **CRLite**, a compressed set of all revocations. **Let's Encrypt shut down its OCSP service on
+   6 Aug 2025** and now publishes revocations only through CRLs. The industry is moving away from
+   OCSP and towards **short-lived certificates**.
 6. **Certificate Transparency** — Chrome requires **SCTs** proving the cert was logged in public
    append-only logs, making mis-issuance publicly detectable
 7. **CertificateVerify** — the server signs a hash of the entire handshake transcript with its
@@ -606,13 +713,21 @@ and you pay one extra RTT.
 >
 > TLS 1.2 allowed **RSA key transport**, where the client encrypted the session key with the
 > server's public key. That has **no forward secrecy**: one stolen key retroactively decrypts
-> everything ever recorded. **TLS 1.3 removed it entirely** — every TLS 1.3 suite is forward-secret.
+> everything ever recorded. **TLS 1.3 removed RSA key transport entirely**, so every *full*
+> TLS 1.3 handshake is forward-secret.
+>
+> Precise caveat (in case he knows it): TLS 1.3 **resumption** has a PSK-only mode (`psk_ke`)
+> with no fresh (EC)DHE, which is not forward-secret with respect to the ticket key. **0-RTT early
+> data** is not forward-secret either, and it can be **replayed**. Browsers use `psk_dhe_ke`
+> (PSK + fresh ECDHE).
 
 ---
 
 # Stage 8 — The HTTP request
 
-ALPN chose `h2`, so this is HTTP/2 framing:
+ALPN chose `h2`, so this is HTTP/2 framing. Remember that the first request to `google.com` gets
+a **`301` to `https://www.google.com/`** (Stage 1.3). The browser then requests `www.google.com`,
+and the request looks like this:
 
 ```
 :method: GET
@@ -628,8 +743,9 @@ cookie: ...
 
 - **Binary framing** instead of text
 - **Pseudo-headers** (`:method`, `:path`) replace the request line
-- **Multiplexing** — many concurrent streams over one TCP connection, ending HTTP/1.1's
-  6-connections-per-origin limit and application-layer head-of-line blocking
+- **Multiplexing**: many concurrent streams over one TCP connection. This ends the need for the
+  ~6 parallel connections per host that browsers opened for HTTP/1.1 (a browser convention, not a
+  protocol rule), and removes HTTP-level head-of-line blocking
 - **HPACK** header compression with a shared dynamic table — hugely effective because headers repeat
   almost verbatim between requests
 
@@ -641,18 +757,31 @@ userspace so a loss on stream 3 doesn't stall stream 7. QUIC also folds the tran
 handshakes together and supports **connection migration** via connection IDs — your session survives
 a WiFi→mobile-data switch, which a 4-tuple-identified TCP connection cannot.
 
-For `google.com` you will very likely be on **HTTP/3** — Google originated QUIC.
+**How does the browser know it can use HTTP/3?** It can't know from DNS A records alone. Two ways:
+- The server advertises it in an **`Alt-Svc` header**. Google sends
+  `alt-svc: h3=":443"; ma=2592000` (verified with `curl -sI https://www.google.com`). The browser
+  remembers it (`ma` is the lifetime in seconds, here 30 days) and uses QUIC **next time**.
+- A **DNS `HTTPS` record** (RFC 9460) can advertise `alpn=h3` before the first connection.
+
+So the **very first visit is usually HTTP/2 over TCP+TLS**, and later visits use **HTTP/3**
+(Chrome races QUIC against TCP, with TCP as the fallback). Google originated QUIC.
 
 ---
 
 # Stage 9 — The server side
 
-Your packet almost certainly does **not** reach a Google datacentre. Google announces its IPs via
-**anycast** from hundreds of edge POPs, so BGP delivers you to the nearest one — often inside your
-own ISP's network.
+Your connection almost certainly does **not** go straight to a Google datacentre. It ends at a
+nearby **Google edge location**. Two mechanisms get you there:
 
-There, a **Google Front End (GFE)** terminates TLS and speaks an internal RPC protocol to backends
-over Google's private backbone.
+- **DNS-based steering (GeoDNS).** Google's authoritative servers return an IP close to **your
+  resolver**, refined by **EDNS Client Subnet**, which tells the server part of your IP. That's
+  why `dig +short google.com` returns different IPs in different cities.
+- **Anycast**, used for services such as `8.8.8.8` and Google Cloud's global load balancer: one IP
+  announced from many places, with BGP picking the nearest.
+
+At the edge, a **Google Front End (GFE)** terminates TLS and forwards the request to backends over
+Google's private backbone. (Separately, **Google Global Cache** nodes sit *inside* ISP networks,
+but they serve cacheable content such as YouTube video, not your search request.)
 
 Generically:
 
@@ -702,16 +831,31 @@ With keep-alive (HTTP/2 default) the connection stays open. When it closes:
 FIN → ← ACK → ← FIN → ACK →     then TIME_WAIT (2×MSL; Linux hardcodes 60s)
 ```
 
-**TIME_WAIT is held by whichever side closes first.** It exists so a delayed duplicate packet cannot
-be mis-delivered into a new connection reusing the same 4-tuple. This is why a server that closes
-many connections accumulates TIME_WAIT sockets and can exhaust ephemeral ports — tuned via
-`net.ipv4.ip_local_port_range` and `tcp_tw_reuse`.
+**TIME_WAIT is held by whichever side closes first** (the "active closer"). It exists for two
+reasons: a delayed duplicate packet must not be mis-delivered into a new connection that reuses
+the same 4-tuple, and if the final ACK is lost, the peer's retransmitted FIN can still be answered.
+
+⚠️ **Precise point about which side hurts:**
+- **Client side (outbound connections):** TIME_WAIT sockets hold **ephemeral source ports**, so a
+  client making many short connections to one destination **can exhaust ports** (`EADDRNOTAVAIL`).
+  Fix: keep-alive/pooling, a wider `ip_local_port_range`, `tcp_tw_reuse`.
+- **Server side:** its TIME_WAIT sockets all use the **listening port (443)** and differ only in
+  the client's address, so they **do not use up ephemeral ports**. They cost some memory and
+  socket-table entries, which is usually harmless (capped by `tcp_max_tw_buckets`).
+  `tcp_tw_reuse` does **not** help servers. It applies only to outgoing connections.
 
 ---
 
 # See it for yourself — run these
 
 > **Reading this once will not stick. Running it will.**
+
+> **You're on a Mac.** Linux-only commands are marked. Mac equivalents:
+> `ip route get X` → `route -n get X` · `ip neigh` → `arp -an` (IPv6: `ndp -an`) ·
+> `ip route` → `netstat -rn` · `strace` → not available (`dtruss` needs SIP off; skip it) ·
+> `ss` → `netstat -an -p tcp` · `ping -M do -s 1472` → `ping -D -s 1472` ·
+> resolver config → `scutil --dns`. Run the Linux ones inside a Linux VM or container, or on a
+> cluster node.
 
 ```bash
 # --- DNS ---
@@ -787,13 +931,15 @@ Any response too large for UDP. The server sets the TC bit expecting a TCP retry
 succeeds. DNSSEC and large zones break.
 
 **Q. Where does TLS terminate — at Google's datacentre?**
-No. At the nearest anycast edge POP, often inside your own ISP. The GFE terminates TLS and speaks
-an internal protocol over Google's private backbone.
+No. At a nearby Google edge location, which you reach through DNS steering (and anycast for some
+services). A **GFE** terminates TLS there and forwards over Google's private backbone.
 
 **Q. The TCP handshake works and small requests are fine, but large uploads hang. What's wrong?**
 ⭐ A **PMTUD black hole**. A link on the path has a smaller MTU, the router drops the oversized
-packet and sends ICMP "Fragmentation Needed" — but a firewall is blocking ICMP, so the sender never
-learns and just retransmits forever. Confirm with `ping -M do -s 1472` and `tracepath`. Common in
+packet and sends ICMP "Fragmentation Needed", but a firewall is blocking ICMP. The sender never
+learns, keeps retransmitting the same oversized packet, and eventually times out. Confirm with
+`ping -M do -s 1472` (Linux) / `ping -D -s 1472` (macOS) and `tracepath`. 1472 + 8 (ICMP header)
++ 20 (IP header) = 1500. Common in
 VPNs and Kubernetes overlay networks; fix with MSS clamping or a lower pod MTU.
 
 **Q. Why is "block all ICMP" bad advice?**
@@ -807,14 +953,17 @@ the protocol entirely.
 interrupted. `ip -6 neigh` is the equivalent of the ARP cache.
 
 **Q. How many connections can one machine make to one destination IP and port?**
-About **28,000** — the size of the ephemeral port range, because a connection is identified by the
-**4-tuple** and only the source port varies. TIME_WAIT makes it worse by holding tuples for 60
+About **28,000** from one source IP on Linux (28,232 = the default range 32768–60999), because a
+connection is identified by the **4-tuple** and only the source port varies. On macOS it's
+16,384 (49152–65535). TIME_WAIT makes it worse by holding tuples for 60
 seconds. Fixes: connection pooling (best), a wider port range, `tcp_tw_reuse`, or more source IPs.
 
 **Q. Connection refused versus connection timeout — what does each tell you?**
-⭐ **Refused** = the packet arrived and the host sent a **TCP RST** — nothing is listening. The
-network is fine; the service is down. **Timeout** = no response at all — something silently dropped
-it. That's a network or firewall problem. One question splits the problem space in half.
+⭐ **Refused** = something actively answered with a **TCP RST**. Usually that's the host itself
+because nothing is listening, which means the path works and the service is down. A firewall
+configured to **REJECT** (instead of DROP) can also send it. **Timeout** = no response at all:
+something silently dropped the packet, typically a firewall or routing problem. One question
+splits the problem space in half.
 
 **Q. How does the packet actually find Google across the internet?**
 **BGP.** ~75,000 autonomous systems exchange reachability with an AS_PATH. Selection is
@@ -858,10 +1007,12 @@ one by merging transport and TLS; **keep-alive** removes them entirely for subse
 
 ### ⭐ Connection refused vs timeout — a distinction that matters
 
-- **Connection refused** → the packet **arrived** and the host actively sent a **TCP RST**. Nothing is
-  listening on that port. **The network is fine; the service is down.**
+- **Connection refused** → something actively sent a **TCP RST**. Usually the host, because
+  nothing is listening on that port: **the path works, the service is down.** (A firewall set to
+  REJECT can also produce this.)
 - **Timeout** → **no response at all.** A firewall silently dropped it, or the host is unreachable.
-  **This is a network problem, not a service problem.**
+  **Look at the network/firewall first.** (Exception: a full accept queue also looks like a hang.
+  See Stage 5.)
 
 **One question — "refused or timeout?" — splits the entire problem space in half.** Very good to say.
 
@@ -875,8 +1026,8 @@ one by merging transport and TLS; **keep-alive** removes them entirely for subse
 |-------|-------------|-------|
 | DNS (uncached) | **20–120 ms** | 0 ms if cached. `ndots` can multiply it |
 | TCP handshake | **1 × RTT** | ~30 ms domestic, ~200 ms intercontinental |
-| TLS 1.3 handshake | **1 × RTT** | TLS 1.2 costs 2. **0 on resumption** |
-| **Total before the request is even sent** | **~3 × RTT** | ⭐ This is the number to quote |
+| TLS 1.3 handshake | **1 × RTT** | TLS 1.2 costs 2. Resumption is still 1 RTT (it skips certificate work); **0-RTT only with early data**, which is replayable |
+| **Total before the request is even sent** | **DNS + 2 × RTT** (≈ 3 round trips) | ⭐ This is the number to quote. Strictly, the DNS round trip is to the resolver, not to Google |
 | TTFB (server processing) | 50–500 ms | Usually the largest single component |
 | Content transfer | Varies | Bandwidth × size |
 | Render | 100 ms – seconds | Render-blocking resources dominate |
@@ -905,6 +1056,9 @@ one by merging transport and TLS; **keep-alive** removes them entirely for subse
 | "TLS encrypts the connection, so nothing leaks" | **SNI, destination IP, DNS, and traffic size/timing all leak** |
 | "TCP handshake is just saying hello" | It negotiates **ISN, MSS, window scale, SACK, timestamps** |
 | "Block all ICMP for security" | ⭐ Breaks **PMTUD** → black hole. Breaks IPv6 entirely |
+| "google.com is on the HSTS preload list" | It isn't (checked 19 Dec 2026). Chrome's **HTTPS-Upgrades** tries HTTPS first; the server then 301s to `www` |
+| "Server TIME_WAIT exhausts ephemeral ports" | Ephemeral-port exhaustion is a **client-side** (outbound) problem |
+| "The browser always uses HTTP/3 with Google" | First visit is usually **h2**; **Alt-Svc** advertises h3 for later visits |
 | "HTTPS means the site is safe" | It means the **transport** is protected and the **domain** is verified. Nothing about the site's intent |
 
 ---
