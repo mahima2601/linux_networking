@@ -151,4 +151,3 @@ those?"* reads as someone who knows the material well enough to organise it.
 
 That is **stronger than a bluff**, because it tells a platform lead you know the boundaries of your
 own knowledge — which is the thing they most need to trust about a hire.
-# linux_networking
